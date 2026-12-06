@@ -220,4 +220,13 @@ describe('tastingAnalytics', () => {
       hasHistoryDivergence({ ...baseSession, status: 'tasting' }, sampleWines, withLateVote, report)
     ).toBe(false);
   });
+
+  it('guards null or undefined bottle prices in buildHistoryReport', () => {
+    const winesWithNullPrice = sampleWines.map((w, idx) =>
+      idx === 0 ? { ...w, price: null as unknown as number } : w
+    );
+    const report = buildHistoryReport(baseSession, winesWithNullPrice, standaloneVotes);
+    expect(report.winnerName).toBeTruthy();
+    expect(report.groupWinner).toContain('$');
+  });
 });

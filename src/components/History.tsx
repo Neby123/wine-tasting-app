@@ -148,7 +148,7 @@ export default function History({ voterName, onRefresh }: HistoryProps) {
           const isStandaloneArchive = hasStandaloneVotes && !hasHeadToHeadVotes;
 
           // Sort participating wines for this session
-          const sortedWines = [...winesWithStats].sort((a, b) => {
+          const sortedWines = winesWithStats.toSorted((a, b) => {
             if (isStandaloneArchive) {
               return b.score - a.score;
             }
@@ -326,7 +326,7 @@ export default function History({ voterName, onRefresh }: HistoryProps) {
                         </thead>
                         <tbody className="divide-y divide-slate-800 text-slate-300">
                           {sortedWines.map((wine, idx) => (
-                            <tr key={wine.name} className="hover:bg-slate-850/50">
+                            <tr key={`${wine.blind_label ?? ''}-${wine.name}-${idx}`} className="hover:bg-slate-850/50">
                               <td className="py-2.5 px-2 font-mono text-slate-500 font-bold">#{idx+1}</td>
                               {wine.blind_label && (
                                 <td className="py-2.5 px-2 text-center font-bold font-serif">

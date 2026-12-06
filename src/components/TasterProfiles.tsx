@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { HistoricalTasting } from '../utils/mockData';
+import type { HistoricalTasting } from '../types/wine';
 import { db } from '../utils/supabase';
 import {
   Users, RefreshCw, TrendingDown, TrendingUp, Heart, Sparkles,

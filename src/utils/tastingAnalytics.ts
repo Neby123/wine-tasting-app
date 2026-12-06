@@ -165,7 +165,7 @@ export const analyzeSessionLeaderboard = (
   const hasHeadToHeadVotes = votes.some(v => !isStandaloneVote(v) && Boolean(v.match_id));
   const isStandaloneSession = hasStandaloneVotes && !hasHeadToHeadVotes;
 
-  const leaderboard = [...wineStats].sort((a, b) => {
+  const leaderboard = wineStats.toSorted((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
     return b.wins - a.wins;
   });
@@ -173,7 +173,7 @@ export const analyzeSessionLeaderboard = (
   let awards: SessionAwards | null = null;
   if (wineStats.length > 0) {
     const bestInShow = leaderboard[0];
-    const sortedByScore = [...wineStats].sort((a, b) => b.score - a.score);
+    const sortedByScore = wineStats.toSorted((a, b) => b.score - a.score);
     let peoplesChoice = sortedByScore[0];
     let isRunnerUp = false;
     if (peoplesChoice && bestInShow && peoplesChoice.id === bestInShow.id && leaderboard.length >= 2) {
@@ -184,13 +184,13 @@ export const analyzeSessionLeaderboard = (
     const bestValuePool = wineStats.filter(w => w.wins > 0);
     const qualifiedPool = bestValuePool.length > 0 ? bestValuePool : wineStats.filter(w => w.score >= 50);
     const finalValuePool = qualifiedPool.length > 0 ? qualifiedPool : wineStats;
-    const bestValue = [...finalValuePool].sort((a, b) => b.valueRatio - a.valueRatio)[0];
+    const bestValue = finalValuePool.toSorted((a, b) => b.valueRatio - a.valueRatio)[0];
 
     const expensiveWines = wineStats.filter(w => w.price >= 20);
     const overpriced =
       expensiveWines.length > 0
-        ? [...expensiveWines].sort((a, b) => a.valueRatio - b.valueRatio)[0]
-        : [...wineStats].sort((a, b) => a.valueRatio - b.valueRatio)[0];
+        ? expensiveWines.toSorted((a, b) => a.valueRatio - b.valueRatio)[0]
+        : wineStats.toSorted((a, b) => a.valueRatio - b.valueRatio)[0];
 
     let giantKillerMatch: GiantKillerSummary | null = null;
     votes.forEach(v => {
@@ -257,6 +257,9 @@ export const analyzeSessionLeaderboard = (
   };
 };
 
+const formatPrice = (p?: number | null): string =>
+  (Number.isFinite(Number(p)) ? Number(p) : 0).toFixed(2);
+
 export const buildHistoryReport = (
   session: WineSession,
   mappedWines: Wine[],
@@ -273,14 +276,14 @@ export const buildHistoryReport = (
     name: session.name,
     date: extractCalendarDate(session.date),
     winnerName: bisWine?.name || 'Unknown',
-    winnerPrice: bisWine?.price || 0,
+    winnerPrice: Number.isFinite(Number(bisWine?.price)) ? Number(bisWine?.price) : 0,
     winnerBroughtBy: bisWine?.submitted_by || 'Unknown',
     winesCount: mappedWines.length,
-    groupWinner: bisWine ? `${bisWine.name} ($${bisWine.price.toFixed(2)})` : 'N/A',
-    secondPlace: sorted[1] ? `${sorted[1].name} ($${sorted[1].price.toFixed(2)})` : 'N/A',
-    bestValue: bestValue ? `${bestValue.name} ($${bestValue.price.toFixed(2)})` : 'N/A',
+    groupWinner: bisWine ? `${bisWine.name} ($${formatPrice(bisWine.price)})` : 'N/A',
+    secondPlace: sorted[1] ? `${sorted[1].name} ($${formatPrice(sorted[1].price)})` : 'N/A',
+    bestValue: bestValue ? `${bestValue.name} ($${formatPrice(bestValue.price)})` : 'N/A',
     giantKiller: giantKillerMatch
-      ? `${giantKillerMatch.winner.name} ($${giantKillerMatch.winner.price.toFixed(2)}) beat ${giantKillerMatch.loser.name} ($${giantKillerMatch.loser.price.toFixed(2)})`
+      ? `${giantKillerMatch.winner.name} ($${formatPrice(giantKillerMatch.winner.price)}) beat ${giantKillerMatch.loser.name} ($${formatPrice(giantKillerMatch.loser.price)})`
       : undefined,
     wines: analysis.wineStats.map(w => ({
       name: w.name,

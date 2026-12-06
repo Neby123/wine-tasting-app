@@ -77,15 +77,23 @@ export default function Settings({
     }
     setPasscodeCheckState('checking');
     setPasscodeCheckNote('Checking passcode with Supabase...');
-    const res = await db.verifyHostPasscode(targetCode);
-    if (res.valid) {
-      setPasscodeCheckState('valid');
-      setPasscodeCheckNote('Verified by database host policy.');
-      return true;
+    try {
+      const res = await db.verifyHostPasscode(targetCode);
+      if (res.valid) {
+        setPasscodeCheckState('valid');
+        setPasscodeCheckNote('Verified by database host policy.');
+        return true;
+      }
+      setPasscodeCheckState('invalid');
+      setPasscodeCheckNote(res.reason || 'Incorrect host passcode.');
+      return false;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify host passcode with Supabase.';
+      setPasscodeCheckState('invalid');
+      setPasscodeCheckNote(msg);
+      onNotify?.(msg, 'error');
+      return false;
     }
-    setPasscodeCheckState('invalid');
-    setPasscodeCheckNote(res.reason || 'Incorrect host passcode.');
-    return false;
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {

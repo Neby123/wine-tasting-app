@@ -94,12 +94,17 @@ describe('supabase data layer', () => {
 
   beforeEach(() => {
     vi.resetModules();
+    vi.unstubAllEnvs();
+    delete (import.meta.env as Record<string, unknown>).VITE_SUPABASE_URL;
+    delete (import.meta.env as Record<string, unknown>).VITE_SUPABASE_ANON_KEY;
     localStorage.clear();
     window.history.replaceState({}, '', '/');
   });
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+    vi.doUnmock('./storage');
+    vi.doUnmock('@supabase/supabase-js');
     vi.unstubAllEnvs();
     vi.clearAllMocks();
   });
@@ -434,5 +439,47 @@ describe('supabase data layer', () => {
 
     const insertCall = mock.calls.find((c) => c.op === 'insert');
     expect((insertCall?.payload as { voter_token?: string })?.voter_token).toBe(tokenA);
+  });
+
+  it('omits default 1234 x-host-passcode when unset', async () => {
+    localStorage.setItem('WINE_TASTING_SB_URL', 'https://demo.supabase.co');
+    localStorage.setItem('WINE_TASTING_SB_KEY', 'anon-key-123');
+    const mock = createMockSupabaseFactory(() => ({ data: null, error: null }));
+    vi.doMock('@supabase/supabase-js', () => ({ createClient: mock.createClient }));
+    await import('./supabase');
+
+    let capturedInit: RequestInit | undefined;
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedInit = init;
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    await mock.getCapturedFetch()!('https://demo.supabase.co/rest/v1/wines', {});
+    const sentHeaders = capturedInit?.headers as Headers;
+    expect(sentHeaders.get('x-host-passcode')).toBeNull();
+  });
+
+  it('rejects attacker or non-HTTPS sb_url params and pins configured VITE_SUPABASE_URL origin', async () => {
+    window.history.replaceState(
+      {},
+      '',
+      '/?sb_url=https://attacker.example/&sb_key=evil-key#tasting'
+    );
+
+    const mock = createMockSupabaseFactory(() => ({ data: null, error: null }));
+    vi.doMock('@supabase/supabase-js', () => ({ createClient: mock.createClient }));
+
+    const { isAllowedSupabaseUrl, supabase } = await import('./supabase');
+    expect(isAllowedSupabaseUrl('https://attacker.example')).toBe(false);
+    expect(isAllowedSupabaseUrl('http://demo.supabase.co')).toBe(false);
+    expect(isAllowedSupabaseUrl('https://demo.supabase.co')).toBe(true);
+    expect(localStorage.getItem('WINE_TASTING_SB_URL')).toBeNull();
+    expect(localStorage.getItem('WINE_TASTING_SB_KEY')).toBeNull();
+    expect(window.location.search).toBe('');
+    expect(supabase).toBeNull();
+
+    vi.stubEnv('VITE_SUPABASE_URL', 'https://trusted-project.supabase.co');
+    expect(isAllowedSupabaseUrl('https://trusted-project.supabase.co')).toBe(true);
+    expect(isAllowedSupabaseUrl('https://evil-project.supabase.co')).toBe(false);
   });
 });

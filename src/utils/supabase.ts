@@ -11,6 +11,22 @@ import {
   generateUuid
 } from './storage';
 
+export const isAllowedSupabaseUrl = (rawUrl: string): boolean => {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const configured = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim();
+    if (configured) {
+      const envOrigin = new URL(configured).origin;
+      return parsed.origin === envOrigin;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host.endsWith('.supabase.co') || host.endsWith('.supabase.in');
+  } catch {
+    return false;
+  }
+};
+
 const getSBConfig = () => {
   if (typeof window !== 'undefined') {
     const params = new URLSearchParams(window.location.search);
@@ -18,21 +34,23 @@ const getSBConfig = () => {
     const keyParam = params.get('sb_key');
 
     if (urlParam && keyParam) {
-      safeStorageSet('WINE_TASTING_SB_URL', urlParam);
-      safeStorageSet('WINE_TASTING_SB_KEY', keyParam);
-
       // Clean URL params so they don't linger in browser address bar
       const newUrl = window.location.pathname + window.location.hash;
       window.history.replaceState({}, document.title, newUrl);
 
-      return { url: urlParam.replace(/\/+$/, ''), key: keyParam };
+      if (isAllowedSupabaseUrl(urlParam)) {
+        safeStorageSet('WINE_TASTING_SB_URL', urlParam);
+        safeStorageSet('WINE_TASTING_SB_KEY', keyParam);
+        return { url: urlParam.replace(/\/+$/, ''), key: keyParam };
+      }
+      console.warn('Rejected disallowed sb_url parameter.');
     }
   }
 
   const rawUrl = (safeStorageGet('WINE_TASTING_SB_URL') || (import.meta.env.VITE_SUPABASE_URL as string) || '').trim();
   const rawKey = (safeStorageGet('WINE_TASTING_SB_KEY') || (import.meta.env.VITE_SUPABASE_ANON_KEY as string) || '').trim();
 
-  if (rawUrl && rawKey) {
+  if (rawUrl && rawKey && isAllowedSupabaseUrl(rawUrl)) {
     const url = rawUrl.replace(/\/+$/, '');
     return { url, key: rawKey };
   }
@@ -58,11 +76,24 @@ export const getOrGenerateVoterToken = (): string => {
 
 const getDynamicHeaders = (): Record<string, string> => {
   const storedPasscode = (safeStorageGet('WINE_TASTING_HOST_PASSCODE') || '').trim();
-  return {
-    'x-voter-token': getOrGenerateVoterToken(),
-    'x-host-passcode': storedPasscode || '1234'
+  const headers: Record<string, string> = {
+    'x-voter-token': getOrGenerateVoterToken()
   };
+  if (storedPasscode) {
+    headers['x-host-passcode'] = storedPasscode;
+  }
+  return headers;
 };
+
+const configuredSupabaseOrigin = (() => {
+  const cfg = getSBConfig();
+  if (!cfg) return null;
+  try {
+    return new URL(cfg.url).origin;
+  } catch {
+    return null;
+  }
+})();
 
 const dynamicFetch: typeof fetch = (input, init) => {
   const headers = new Headers(
@@ -77,7 +108,16 @@ const dynamicFetch: typeof fetch = (input, init) => {
   if (!headers.has('x-voter-token')) {
     headers.set('x-voter-token', dynamicHeaders['x-voter-token']);
   }
-  if (!headers.has('x-host-passcode')) {
+  let sameConfiguredOrigin = true;
+  if (configuredSupabaseOrigin) {
+    try {
+      const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      sameConfiguredOrigin = new URL(reqUrl, configuredSupabaseOrigin).origin === configuredSupabaseOrigin;
+    } catch {
+      sameConfiguredOrigin = false;
+    }
+  }
+  if (!headers.has('x-host-passcode') && dynamicHeaders['x-host-passcode'] && sameConfiguredOrigin) {
     headers.set('x-host-passcode', dynamicHeaders['x-host-passcode']);
   }
   return fetch(input, { ...init, headers });
@@ -110,17 +150,37 @@ const WISHLIST_PUBLIC_COLUMNS = 'id,voter_name,wine_name,producer,vintage,variet
  * raises PGRST204 if extended columns are absent from the live votes table.
  * Includes voter_token matching the x-voter-token header so RLS INSERT policies pass.
  */
+const STANDALONE_METRIC_KEYS = [
+  'perceived_price_1',
+  'buy_again_1',
+  'acidity_1',
+  'body_1',
+  'sweetness_1'
+] as const;
+
+export const rollbackRevealedWines = async (
+  client: NonNullable<typeof supabase>,
+  mapping: Record<string, string>
+): Promise<void> => {
+  const results = await Promise.all(
+    Object.values(mapping).map(wineId =>
+      client.from('wines').update({ revealed: false, blind_label: null }).eq('id', wineId)
+    )
+  );
+  results.forEach(r => {
+    if (r.error) console.error('Wine reveal rollback error:', r.error);
+  });
+};
+
 const serializeVoteForDb = (vote: Omit<Vote, 'id'>) => {
   const isStandalone = vote.match_id?.startsWith('STANDALONE_') || vote.wine_1_label === vote.wine_2_label;
   let notesWine2: string | null = vote.notes_wine_2 || null;
 
   if (isStandalone) {
     const meta: Record<string, unknown> = {};
-    if (vote.perceived_price_1 !== undefined) meta.perceived_price_1 = vote.perceived_price_1;
-    if (vote.buy_again_1 !== undefined) meta.buy_again_1 = vote.buy_again_1;
-    if (vote.acidity_1 !== undefined) meta.acidity_1 = vote.acidity_1;
-    if (vote.body_1 !== undefined) meta.body_1 = vote.body_1;
-    if (vote.sweetness_1 !== undefined) meta.sweetness_1 = vote.sweetness_1;
+    for (const key of STANDALONE_METRIC_KEYS) {
+      if (vote[key] !== undefined) meta[key] = vote[key];
+    }
     notesWine2 = Object.keys(meta).length > 0 ? JSON.stringify({ __v: 1, ...meta }) : null;
   }
 
@@ -146,18 +206,14 @@ const hydrateVoteFromDb = (row: any): Vote => {
       const meta = JSON.parse(row.notes_wine_2);
       const hasKnownMeta = meta && typeof meta === 'object' && (
         meta.__v === 1 ||
-        meta.perceived_price_1 !== undefined ||
-        meta.buy_again_1 !== undefined ||
-        meta.acidity_1 !== undefined ||
-        meta.body_1 !== undefined ||
-        meta.sweetness_1 !== undefined
+        STANDALONE_METRIC_KEYS.some(key => meta[key] !== undefined)
       );
       if (hasKnownMeta) {
-        if (meta.perceived_price_1 !== undefined) vote.perceived_price_1 = meta.perceived_price_1;
-        if (meta.buy_again_1 !== undefined) vote.buy_again_1 = meta.buy_again_1;
-        if (meta.acidity_1 !== undefined) vote.acidity_1 = meta.acidity_1;
-        if (meta.body_1 !== undefined) vote.body_1 = meta.body_1;
-        if (meta.sweetness_1 !== undefined) vote.sweetness_1 = meta.sweetness_1;
+        for (const key of STANDALONE_METRIC_KEYS) {
+          if (meta[key] !== undefined) {
+            (vote as unknown as Record<string, unknown>)[key] = meta[key];
+          }
+        }
         vote.notes_wine_2 = undefined;
       }
     } catch {
@@ -208,17 +264,19 @@ export const db = {
   createSession: async (name: string, date?: string): Promise<WineSession> => {
     const client = ensureClient();
     // Complete previously open active sessions if any exist
-    const { data: activeSessions } = await client
+    const { data: activeSessions, error: activeErr } = await client
       .from('sessions')
       .select('id')
       .neq('status', 'completed');
+    if (activeErr) throw activeErr;
 
     if (activeSessions && activeSessions.length > 0) {
       const activeIds = activeSessions.map(s => s.id);
-      await client
+      const { error: closeErr } = await client
         .from('sessions')
         .update({ status: 'completed' })
         .in('id', activeIds);
+      if (closeErr) throw closeErr;
     }
 
     const newSession = {
@@ -335,12 +393,7 @@ export const db = {
     const results = await Promise.all(updates);
     const errors = results.filter(r => r.error);
     if (errors.length > 0) {
-      // Rollback any partially revealed wines
-      await Promise.all(
-        Object.values(mapping).map(wineId =>
-          client.from('wines').update({ revealed: false, blind_label: null }).eq('id', wineId)
-        )
-      );
+      await rollbackRevealedWines(client, mapping);
       throw new Error(`Failed to reveal wines: ${errors[0].error?.message || 'Update failed'}`);
     }
 

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useId, useRef, useCallback } from 'react';
-import { db, supabase } from './utils/supabase';
+import { db, rollbackRevealedWines, supabase } from './utils/supabase';
 import type {
   WineSession,
   Wine,
@@ -52,6 +52,13 @@ const getTabFromHash = (): TabValue => {
   const raw = window.location.hash.replace(/^#/, '');
   return (TAB_VALUES as readonly string[]).includes(raw) ? (raw as TabValue) : 'intake';
 };
+
+const navBtnClass = (active: boolean, withDisabledStyle = false) =>
+  `min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
+    active
+      ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
+      : `text-slate-400 hover:text-slate-200 hover:bg-slate-850/60${withDisabledStyle ? ' disabled:opacity-30 disabled:pointer-events-none' : ''}`
+  }`;
 
 export default function App() {
   const formIdBase = useId();
@@ -126,14 +133,18 @@ export default function App() {
     []
   );
 
+  const clearSessionState = useCallback(() => {
+    setActiveSession(null);
+    setWines([]);
+    setVotes([]);
+    setHasLateArchiveDesync(false);
+  }, []);
+
   // Load active session and data
   const loadData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     if (!supabase) {
-      setActiveSession(null);
-      setWines([]);
-      setVotes([]);
-      setHasLateArchiveDesync(false);
+      clearSessionState();
       setLoadError('Supabase is not configured. Please enter your database URL and API key in Settings.');
       setLoading(false);
       return;
@@ -174,7 +185,7 @@ export default function App() {
         setLoading(false);
       }
     }
-  }, [refreshArchiveDesyncStatus]);
+  }, [clearSessionState, refreshArchiveDesyncStatus]);
 
   // Initial load & verified cleanup of legacy local/mock keys
   useEffect(() => {
@@ -231,7 +242,9 @@ export default function App() {
     const client = supabase;
     if (!client) return;
 
-    const channel = client.channel(`active-session-${activeSession.id}`);
+    let cancelled = false;
+    const boundSessionId = activeSession.id;
+    const channel = client.channel(`active-session-${boundSessionId}`);
 
     channel
       .on(
@@ -240,27 +253,31 @@ export default function App() {
           event: '*',
           schema: 'public',
           table: 'sessions',
-          filter: `id=eq.${activeSession.id}`
+          filter: `id=eq.${boundSessionId}`
         },
         async (payload) => {
-          const newSession = payload.new as WineSession;
-          if (!newSession || !newSession.id) {
-            setActiveSession(null);
-            setWines([]);
-            setVotes([]);
-            setHasLateArchiveDesync(false);
-          } else {
-            setActiveSession(newSession);
-            if (newSession.status === 'completed') {
-              const [w, v] = await Promise.all([
-                db.getWines(newSession.id),
-                db.getVotes(newSession.id)
-              ]);
-              setWines(w);
-              setVotes(v);
-              setCurrentTab(prev => (prev === 'intake' || prev === 'tasting' ? 'dashboard' : prev));
-              void refreshArchiveDesyncStatus(newSession, w, v);
+          try {
+            const seq = ++loadSeqRef.current;
+            const newSession = payload.new as WineSession;
+            if (cancelled || seq !== loadSeqRef.current) return;
+            if (!newSession || !newSession.id) {
+              clearSessionState();
+            } else if (newSession.id === boundSessionId) {
+              setActiveSession(newSession);
+              if (newSession.status === 'completed') {
+                const [w, v] = await Promise.all([
+                  db.getWines(newSession.id),
+                  db.getVotes(newSession.id)
+                ]);
+                if (cancelled || seq !== loadSeqRef.current) return;
+                setWines(w);
+                setVotes(v);
+                setCurrentTab(prev => (prev === 'intake' || prev === 'tasting' ? 'dashboard' : prev));
+                void refreshArchiveDesyncStatus(newSession, w, v);
+              }
             }
+          } catch (err) {
+            console.error('Realtime session update error:', err);
           }
         }
       )
@@ -270,11 +287,17 @@ export default function App() {
           event: '*',
           schema: 'public',
           table: 'wines',
-          filter: `session_id=eq.${activeSession.id}`
+          filter: `session_id=eq.${boundSessionId}`
         },
         async () => {
-          const updatedWines = await db.getWines(activeSession.id);
-          setWines(updatedWines);
+          try {
+            const seq = ++loadSeqRef.current;
+            const updatedWines = await db.getWines(boundSessionId);
+            if (cancelled || seq !== loadSeqRef.current) return;
+            setWines(updatedWines);
+          } catch (err) {
+            console.error('Realtime wines update error:', err);
+          }
         }
       )
       .on(
@@ -283,17 +306,24 @@ export default function App() {
           event: '*',
           schema: 'public',
           table: 'votes',
-          filter: `session_id=eq.${activeSession.id}`
+          filter: `session_id=eq.${boundSessionId}`
         },
         async () => {
-          const updatedVotes = await db.getVotes(activeSession.id);
-          setVotes(updatedVotes);
-          void refreshArchiveDesyncStatus(activeSession, winesRef.current, updatedVotes);
+          try {
+            const seq = ++loadSeqRef.current;
+            const updatedVotes = await db.getVotes(boundSessionId);
+            if (cancelled || seq !== loadSeqRef.current) return;
+            setVotes(updatedVotes);
+            void refreshArchiveDesyncStatus(activeSession, winesRef.current, updatedVotes);
+          } catch (err) {
+            console.error('Realtime votes update error:', err);
+          }
         }
       )
       .subscribe();
 
     return () => {
+      cancelled = true;
       client.removeChannel(channel);
     };
   }, [activeSession?.id, activeSession?.status, refreshArchiveDesyncStatus]);
@@ -443,60 +473,36 @@ export default function App() {
     }
   };
 
-  const syncHistoryArchiveNow = useCallback(
-    async (sessionOverride?: WineSession, winesOverride?: Wine[], votesOverride?: Vote[]) => {
-      const targetSession = sessionOverride || activeSession;
-      if (!targetSession) return;
-      setSyncingArchive(true);
-      try {
-        const [freshWines, freshVotes] = await Promise.all([
-          winesOverride ? Promise.resolve(winesOverride) : db.getWines(targetSession.id).catch(() => wines),
-          votesOverride ? Promise.resolve(votesOverride) : db.getVotes(targetSession.id).catch(() => votes)
-        ]);
-        const report = buildHistoryReport(targetSession, freshWines, freshVotes);
-        await db.addHistorySession(report);
-        setWines(freshWines);
-        setVotes(freshVotes);
-        setHasLateArchiveDesync(false);
-        addToast('History archive synchronized with latest ratings.', 'success');
-      } catch (err) {
-        console.error('Failed to sync history archive:', err);
-        addToast('Failed to sync history archive. Verify Host Mode & passcode in Settings.', 'error');
-      } finally {
-        setSyncingArchive(false);
-      }
-    },
-    [activeSession, wines, votes, addToast]
-  );
+  const syncHistoryArchiveNow = useCallback(async () => {
+    if (!activeSession) return;
+    setSyncingArchive(true);
+    try {
+      const [freshWines, freshVotes] = await Promise.all([
+        db.getWines(activeSession.id),
+        db.getVotes(activeSession.id)
+      ]);
+      const report = buildHistoryReport(activeSession, freshWines, freshVotes);
+      await db.addHistorySession(report);
+      setWines(freshWines);
+      setVotes(freshVotes);
+      setHasLateArchiveDesync(false);
+      addToast('History archive synchronized with latest ratings.', 'success');
+    } catch (err) {
+      console.error('Failed to sync history archive:', err);
+      addToast('Failed to sync history archive. Verify Host Mode & passcode in Settings.', 'error');
+    } finally {
+      setSyncingArchive(false);
+    }
+  }, [activeSession, addToast]);
 
   const handleRevealWines = async (mapping: Record<string, string>) => {
     if (!activeSession || revealingRef.current) return;
     revealingRef.current = true;
     setLoading(true);
     try {
-      const [latestWinesRaw, latestVotesRaw] = await Promise.all([
-        db.getWines(activeSession.id).catch(() => wines),
-        db.getVotes(activeSession.id).catch(() => votes)
-      ]);
-      const sourceWines = latestWinesRaw.length > 0 ? latestWinesRaw : wines;
-      const sourceVotes = latestVotesRaw.length > 0 ? latestVotesRaw : votes;
+      const sourceVotes = await db.getVotes(activeSession.id);
 
-      const labelByWineId: Record<string, string> = {};
-      Object.entries(mapping).forEach(([label, wineId]) => {
-        labelByWineId[wineId] = label;
-      });
-      const mappedWinesPreview = sourceWines.map(w => ({
-        ...w,
-        blind_label: labelByWineId[w.id] || w.blind_label,
-        revealed: Boolean(labelByWineId[w.id] || w.revealed)
-      }));
-
-      const report = buildHistoryReport(activeSession, mappedWinesPreview, sourceVotes);
-
-      // Persist idempotent history archive BEFORE mutating wines/session state
-      await db.addHistorySession(report);
-
-      // Reveal wines (rolls back on partial failure)
+      // Reveal wines FIRST (rolls back on partial failure; never leaks blind_label spoilers pre-reveal)
       const updatedWines = await db.mapAndRevealWines(activeSession.id, mapping);
 
       // Mark session completed (rolls back reveal flags if status update fails)
@@ -504,18 +510,19 @@ export default function App() {
       try {
         updatedSession = await db.updateSessionStatus(activeSession.id, 'completed');
       } catch (statusErr) {
-        const sbClient = supabase;
-        if (sbClient) {
-          const rollbackRes = await Promise.all(
-            Object.values(mapping).map(wineId =>
-              sbClient.from('wines').update({ revealed: false, blind_label: null }).eq('id', wineId)
-            )
-          );
-          rollbackRes.forEach(r => {
-            if (r.error) console.error('Wine reveal rollback error:', r.error);
-          });
+        if (supabase) {
+          await rollbackRevealedWines(supabase, mapping);
         }
         throw statusErr;
+      }
+
+      const report = buildHistoryReport(updatedSession || activeSession, updatedWines, sourceVotes);
+      let archiveFailed = false;
+      try {
+        await db.addHistorySession(report);
+      } catch (archiveErr) {
+        archiveFailed = true;
+        console.error('Failed to persist history archive after reveal:', archiveErr);
       }
 
       // Best-effort personal wishlist sync for acting voter's "buy_again = yes" picks
@@ -560,9 +567,13 @@ export default function App() {
       setWines(updatedWines);
       setVotes(sourceVotes);
       setActiveSession(updatedSession);
-      setHasLateArchiveDesync(false);
+      setHasLateArchiveDesync(archiveFailed);
       setCurrentTab('dashboard');
-      addToast('Wines unbagged & session archived!', 'success');
+      if (archiveFailed) {
+        addToast('Wines revealed, but history archive save failed. Retry Sync Archive.', 'error');
+      } else {
+        addToast('Wines unbagged & session archived!', 'success');
+      }
     } catch (err) {
       console.error('Failed to reveal wines:', err);
       await loadData().catch(() => {});
@@ -574,10 +585,6 @@ export default function App() {
     }
   };
 
-  const handleRequestResetSession = async () => {
-    setResetConfirmOpen(true);
-  };
-
   const handleConfirmResetSession = async () => {
     if (!activeSession) {
       setResetConfirmOpen(false);
@@ -586,10 +593,7 @@ export default function App() {
     setResettingSession(true);
     try {
       await db.updateSessionStatus(activeSession.id, 'completed');
-      setActiveSession(null);
-      setWines([]);
-      setVotes([]);
-      setHasLateArchiveDesync(false);
+      clearSessionState();
       setCurrentTab('intake');
       setResetConfirmOpen(false);
       addToast('Session closed. Ready to initialize a fresh tasting.', 'info');
@@ -705,17 +709,10 @@ export default function App() {
               type="button"
               aria-current={!activeSession && currentTab === 'intake' ? 'page' : undefined}
               onClick={() => {
-                setActiveSession(null);
-                setWines([]);
-                setVotes([]);
-                setHasLateArchiveDesync(false);
+                clearSessionState();
                 setCurrentTab('intake');
               }}
-              className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-                !activeSession && currentTab === 'intake'
-                  ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60'
-              }`}
+              className={navBtnClass(!activeSession && currentTab === 'intake')}
             >
               <PlusCircle className="w-4 h-4 text-wine-400" aria-hidden="true" /> New Session
             </button>
@@ -728,11 +725,7 @@ export default function App() {
                 aria-current={currentTab === 'intake' ? 'page' : undefined}
                 onClick={() => setCurrentTab('intake')}
                 disabled={activeSession.status !== 'setup'}
-                className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-                  currentTab === 'intake'
-                    ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60 disabled:opacity-30 disabled:pointer-events-none'
-                }`}
+                className={navBtnClass(currentTab === 'intake', true)}
               >
                 <ClipboardList className="w-4 h-4" aria-hidden="true" /> Register ({wines.length})
               </button>
@@ -742,11 +735,7 @@ export default function App() {
                 aria-current={currentTab === 'tasting' ? 'page' : undefined}
                 onClick={() => setCurrentTab('tasting')}
                 disabled={activeSession.status === 'setup'}
-                className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-                  currentTab === 'tasting'
-                    ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60 disabled:opacity-30 disabled:pointer-events-none'
-                }`}
+                className={navBtnClass(currentTab === 'tasting', true)}
               >
                 <FileText className="w-4 h-4 text-wine-400" aria-hidden="true" /> Tasting Sheet
               </button>
@@ -756,11 +745,7 @@ export default function App() {
                 aria-current={currentTab === 'dashboard' ? 'page' : undefined}
                 onClick={() => setCurrentTab('dashboard')}
                 disabled={activeSession.status === 'setup'}
-                className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-                  currentTab === 'dashboard'
-                    ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60 disabled:opacity-30 disabled:pointer-events-none'
-                }`}
+                className={navBtnClass(currentTab === 'dashboard', true)}
               >
                 <Trophy className="w-4 h-4 text-gold-400" aria-hidden="true" /> Standings &amp; Stats
               </button>
@@ -771,11 +756,7 @@ export default function App() {
             type="button"
             aria-current={currentTab === 'history' ? 'page' : undefined}
             onClick={() => setCurrentTab('history')}
-            className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-              currentTab === 'history'
-                ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60'
-            }`}
+            className={navBtnClass(currentTab === 'history')}
           >
             <HistoryIcon className="w-4 h-4" aria-hidden="true" /> History
           </button>
@@ -784,11 +765,7 @@ export default function App() {
             type="button"
             aria-current={currentTab === 'palate' ? 'page' : undefined}
             onClick={() => setCurrentTab('palate')}
-            className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-              currentTab === 'palate'
-                ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60'
-            }`}
+            className={navBtnClass(currentTab === 'palate')}
           >
             <Users className="w-4 h-4" aria-hidden="true" /> Palate
           </button>
@@ -797,11 +774,7 @@ export default function App() {
             type="button"
             aria-current={currentTab === 'cellar' ? 'page' : undefined}
             onClick={() => setCurrentTab('cellar')}
-            className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-              currentTab === 'cellar'
-                ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60'
-            }`}
+            className={navBtnClass(currentTab === 'cellar')}
           >
             <Star className="w-4 h-4" aria-hidden="true" /> Cellar
           </button>
@@ -810,11 +783,7 @@ export default function App() {
             type="button"
             aria-current={currentTab === 'settings' ? 'page' : undefined}
             onClick={() => setCurrentTab('settings')}
-            className={`min-h-[44px] px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 ${
-              currentTab === 'settings'
-                ? 'bg-white shadow-sm border border-slate-800 text-wine-200 font-bold'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-slate-850/60'
-            }`}
+            className={navBtnClass(currentTab === 'settings')}
           >
             <SettingsIcon className="w-4 h-4" aria-hidden="true" /> Settings
           </button>
@@ -1001,10 +970,10 @@ export default function App() {
                 isHost={isHost}
                 matchWinners={activeSession.match_winners || {}}
                 onRevealWines={handleRevealWines}
-                onResetSession={handleRequestResetSession}
+                onResetSession={async () => setResetConfirmOpen(true)}
                 hasLateArchiveDesync={hasLateArchiveDesync}
                 syncingArchive={syncingArchive}
-                onSyncArchive={() => syncHistoryArchiveNow()}
+                onSyncArchive={syncHistoryArchiveNow}
               />
             )}
           </div>

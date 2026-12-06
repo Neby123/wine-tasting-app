@@ -616,7 +616,7 @@ export default function IntakeForm({
                           <div className="min-w-0">
                             <p className="font-semibold truncate text-slate-100">{bottle.name}</p>
                             <p className="text-[11px] text-slate-500 truncate">
-                              {bottle.vintage} · {bottle.region} · <span className="text-amber-800 font-bold">${bottle.price.toFixed(2)}</span>
+                              {bottle.vintage} · {bottle.region} · <span className="text-amber-800 font-bold">${Number(bottle.price ?? 0).toFixed(2)}</span>
                             </p>
                           </div>
                           {alreadyAdded ? (
@@ -719,7 +719,7 @@ export default function IntakeForm({
                               <div className="text-xs text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
                                 <span>By: <strong className="text-slate-200">{wine.submitted_by}</strong></span>
                                 <span>•</span>
-                                <span className="text-amber-800 font-bold">${wine.price.toFixed(2)}</span>
+                                <span className="text-amber-800 font-bold">${Number(wine.price ?? 0).toFixed(2)}</span>
                                 {wine.varietal && (
                                   <>
                                     <span>•</span>
