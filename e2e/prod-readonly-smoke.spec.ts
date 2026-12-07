@@ -48,7 +48,7 @@ test.describe('Read-only smoke verification', () => {
 
     if (isConnected) {
       await nav.getByRole('button', { name: /^History$/i }).click();
-      await expect(page.getByRole('heading', { name: /Historical Tasting Archives|No History Found|Failed to Load History/i })).toBeVisible();
+      await expect(page.getByRole('heading', { name: /Historical(?: Tasting)? Archives|No History Found|Failed to Load History/i })).toBeVisible();
     }
 
     const horizontalOverflow = await page.evaluate(
